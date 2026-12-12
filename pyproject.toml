@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loopswap"
+version = "0.1.0"
+description = "Routing-coupled expert offloading for looped mixture-of-experts"
+license = "Apache-2.0"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.24"]
+
+[project.urls]
+Homepage = "https://github.com/Rui-Fang/LoopSwap"
+Repository = "https://github.com/Rui-Fang/LoopSwap"
+
+[project.optional-dependencies]
+vllm = ["torch", "vllm", "triton", "ninja"]
+milp = ["scipy>=1.11"]
+eval = ["datasets", "lm-eval"]
+dev = ["pytest>=8", "torch", "triton", "scipy", "ninja", "build"]
+
+[tool.setuptools.package-data]
+"loopswap.core.cpp" = ["*.cpp", "*.h", "*.cu", "*.cuh"]
+"loopswap.vllm" = ["*.cpp", "*.h", "*.cu", "*.cuh", "licenses/*.txt"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"
