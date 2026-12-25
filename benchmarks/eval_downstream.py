@@ -12,10 +12,16 @@ def generate(args, config):
     from loopswap.vllm import install_paged_inkling
     from loopswap.vllm.eval_harness import make_llm
 
+    max_batched = (
+        args.max_num_batched_tokens
+        if args.max_num_batched_tokens is not None
+        else max(args.max_length, min(32768, max(4096, args.batch_size * args.max_length)))
+    )
     llm = make_llm(
         config.checkpoint,
         max_model_len=args.max_length,
-        max_num_batched_tokens=max(4096, args.batch_size * args.max_length),
+        max_num_batched_tokens=max_batched,
+        kv_cache_memory_bytes=int(round(args.kv_cache_gib * 1024**3)),
     )
     runtime = install_paged_inkling(llm, config)
     from vllm import SamplingParams
@@ -70,14 +76,19 @@ def evaluate(args, config):
             scorer = TeacherForcedScorer(self.model, self.runtime, allow_physical=True)
             return scorer.score_choices(requests)
 
+    max_batched = (
+        args.max_num_batched_tokens
+        if args.max_num_batched_tokens is not None
+        else max(4096, args.batch_size * args.max_length)
+    )
     model = PagedModel(
         pretrained=str(config.checkpoint),
         batch_size=args.batch_size,
         max_model_len=args.max_length,
         max_num_seqs=32,
         max_gen_toks=args.max_tokens,
-        kv_cache_memory_bytes=6 * 1024**3,
-        max_num_batched_tokens=max(4096, args.batch_size * args.max_length),
+        kv_cache_memory_bytes=int(round(args.kv_cache_gib * 1024**3)),
+        max_num_batched_tokens=max_batched,
         enable_prefix_caching=False,
         enable_trace_replay=True,
         async_scheduling=False,
@@ -103,12 +114,20 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     policy_args(p)
     p.add_argument("--mode", choices=("lm-eval", "generate"), required=True)
+    p.add_argument(
+        "--paging-mode",
+        choices=("humming_paged", "bf16_paged", "resident_sim"),
+        default="humming_paged",
+        help="Expert paging backend mode",
+    )
     p.add_argument("--tasks", help="Comma-separated harness task names")
     p.add_argument("--input", help="JSONL path or dataset name[:configuration[:split]]")
     p.add_argument("--prompt-field", default="prompt")
     p.add_argument("--prediction-field", default="prediction")
     p.add_argument("--max-tokens", type=int, default=256)
     p.add_argument("--max-length", type=int, default=4096)
+    p.add_argument("--max-num-batched-tokens", type=int)
+    p.add_argument("--kv-cache-gib", type=float, default=6.0)
     p.add_argument("--limit", type=int)
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
@@ -123,7 +142,11 @@ def main():
         p.error("lm-eval requires --tasks and does not take --input")
     if not 0 < args.max_tokens < args.max_length or (args.limit is not None and args.limit < 1):
         p.error("Use positive limits and a generation length below --max-length")
-    config = configured(p, args, "humming_paged")
+    if args.kv_cache_gib <= 0 or (
+        args.max_num_batched_tokens is not None and args.max_num_batched_tokens < args.max_length
+    ):
+        p.error("Use positive --kv-cache-gib and --max-num-batched-tokens >= --max-length")
+    config = configured(p, args, args.paging_mode)
     (generate if args.mode == "generate" else evaluate)(args, config)
 
 

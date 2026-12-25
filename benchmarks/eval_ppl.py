@@ -18,7 +18,6 @@ def main():
     parser.add_argument("--prompt-len", type=int, default=64)
     parser.add_argument("--decode-steps", type=int, default=128)
     parser.add_argument("--batches", type=int, default=1)
-    parser.add_argument("--eviction", choices=("markov", "unified_lru", "per_layer_lru"), default="markov")
     parser.add_argument(
         "--audit-lp", action="store_true", help="Evaluate the LP bound at each live decode visit"
     )

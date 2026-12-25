@@ -476,13 +476,13 @@ struct Pool {
                 std::push_heap(first, end);
             }
         };
-        if (eviction_override == 1 || eviction_override == 3 || (policy != periodic && eviction_override != 2)) {
+        if (eviction_override == 1 || eviction_override == 3 || eviction_override == 5 || (policy != periodic && eviction_override != 2)) {
             for (int slot = 0; slot < int(occupants.size()); ++slot) {
                 const int page = occupants[slot];
                 if (page < 0 || last[page] == step) continue;
                 double score = priority[page];
                 if (oracle) score = -future[page];
-                if (policy == lfu) score = counts[page];
+                if (policy == lfu || eviction_override == 5) score = counts[page];
                 if (policy == rhac) score = core_priority[page];
                 if (eviction_override == 1) score = 0.;
                 if (eviction_override == 3) {
@@ -560,6 +560,7 @@ struct Pool {
                     const int page = base + e;
                     misses += location[page] < 0;
                     last[page] = step;
+                    if (eviction_override == 5) ++counts[page];
                     if (oracle) future[page] = next[b*top + k];
                 }
             }
@@ -593,7 +594,7 @@ struct Pool {
             }
         }
         if (j == visits - 1) ++union_steps;
-        if (eviction_override == 4) {
+        if (eviction_override == 4 || ((eviction_override == 1 || eviction_override == 5) && !ema_age.empty())) {
             // Online per-visit activation EMA; no offline renewal or lookahead prior.
             bool active[experts]{};
             for (int i = 0; i < u; ++i) active[unique_active[i]] = true;

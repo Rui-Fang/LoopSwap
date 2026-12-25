@@ -70,6 +70,7 @@ def main():
         single_graph=config.single_graph,
         tau=config.tau,
         policy=args.policy,
+        eviction=args.eviction,
         batch_size=batch,
         cache_slots=args.cache_slots,
         lam=args.lam,

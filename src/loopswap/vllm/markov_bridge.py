@@ -39,7 +39,9 @@ class MarkovCoordinator(BatchUnionCoordinator):
     def __init__(self, config, *, step_weights=UNIT_WEIGHTS, use_exchange=False):
         super().__init__(
             planner_library(), config, step_weights=step_weights, lam=config.lambda_,
-            use_exchange=use_exchange, selector_mode=SELECTORS.get(config.policy, 0),
+            use_exchange=use_exchange,
+            eviction_mode={"unified_lru": 1, "unified_lfu": 3}.get(config.eviction, 0),
+            selector_mode=SELECTORS.get(config.policy, 0),
         )
         if any(not ptr for ptr in self.ptrs):
             self.close()

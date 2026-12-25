@@ -204,7 +204,8 @@ def setup_engine():
 
 
 def make_llm(model, *, max_model_len=1024, max_num_batched_tokens=4096,
-             cudagraph_capture_sizes=None, trace_replay=False):
+             cudagraph_capture_sizes=None, trace_replay=False,
+             kv_cache_memory_bytes=6 * 1024**3):
     """Construct a synchronous single-device engine with decode graph capture."""
     setup_engine()
     from vllm import LLM
@@ -212,7 +213,7 @@ def make_llm(model, *, max_model_len=1024, max_num_batched_tokens=4096,
     return LLM(
         model=str(model), tensor_parallel_size=1, max_model_len=max_model_len, max_num_seqs=32,
         max_num_batched_tokens=max_num_batched_tokens, enable_prefix_caching=False, seed=42,
-        kv_cache_memory_bytes=6 * 1024**3, trust_remote_code=False,
+        kv_cache_memory_bytes=kv_cache_memory_bytes, trust_remote_code=False,
         enable_trace_replay=trace_replay, logprobs_mode="raw_logprobs",
         async_scheduling=False,
         compilation_config={"cudagraph_mode": "PIECEWISE", "use_breakable_cudagraph": True,

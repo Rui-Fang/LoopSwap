@@ -47,6 +47,34 @@ def test_single_graph_config_validation():
     with pytest.raises(ValueError, match="mutually exclusive"):
         PagingConfig(policy="OEA-Cache", mode="resident_sim", lambda_=0.65, cuda_markov=True, single_graph=True)
 
+    # Allow unified_lfu eviction on shared-pool single-graph routers and reject on cuda_markov
+    for pol, lam, tau in (
+        ("Facility-Location", 0.25, 0.0),
+        ("OEA-Std", 0.7, 0.0),
+        ("OEA-Cache", 0.715, 0.0),
+        ("XShare-TopK", 0.5, 0.0),
+        ("MoCCE", 0.25, 0.0),
+        ("CECAR-style", 0.75, 0.0),
+        ("Drop-Miss", 0.0, 0.15),
+    ):
+        cfg_lfu = PagingConfig(
+            policy=pol,
+            mode="bf16_paged",
+            c=16,
+            logical_batch=4,
+            lambda_=lam,
+            tau=tau,
+            eviction="unified_lfu",
+            mocce_path=cal if pol == "MoCCE" else None,
+            single_graph=True,
+        )
+        assert cfg_lfu.single_graph is True
+        assert cfg_lfu.uses_renewal is False
+        assert cfg_lfu.eviction_id == 5
+
+    with pytest.raises(ValueError, match="auto eviction"):
+        PagingConfig(policy="OEA-Cache", mode="resident_sim", lambda_=0.7, eviction="unified_lfu", cuda_markov=True)
+
     # Reject unsupported policy / eviction / options
     for bad_kwargs in (
         dict(policy="Renewal", mode="humming_paged", single_graph=True),
@@ -197,3 +225,29 @@ def test_graph_gate_rejects_unverified_decode(segments, eagers):
 
     with pytest.raises(RuntimeError):
         assert_single_graph_decode({"('decode', 4)": {"segments": segments, "eagers": eagers}}, "gate")
+
+
+def test_single_graph_from_runtime_maps_unified_lfu(monkeypatch):
+    from loopswap.vllm.single_graph import SingleGraphPhysicalSimulator
+
+    captured = {}
+
+    def fake_init(self, runtime, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(SingleGraphPhysicalSimulator, "__init__", fake_init)
+    for pol, expected_sel in (("OEA-Cache", 4), ("CECAR-style", 6), ("Facility-Location", 0)):
+        captured.clear()
+        cfg = PagingConfig(
+            policy=pol,
+            mode="bf16_paged",
+            c=16,
+            logical_batch=4,
+            lambda_=0.5,
+            eviction="unified_lfu",
+            single_graph=True,
+        )
+        runtime = SimpleNamespace(config=cfg, coordinator=SimpleNamespace())
+        SingleGraphPhysicalSimulator.from_runtime(runtime)
+        assert captured["eviction_mode"] == 3
+        assert captured["selector_mode"] == expected_sel

@@ -64,7 +64,7 @@ class PagingConfig:
     physical_batch: int | None = None
     lambda_: float = 0.0
     tau: float = 0.0
-    eviction: Literal["auto", "unified_lru", "renewal", "schedule_lru", "loopswap_ema"] = "auto"
+    eviction: Literal["auto", "unified_lru", "unified_lfu", "renewal", "schedule_lru", "loopswap_ema"] = "auto"
     separable_chi: bool = False
     chi_floor: float = 1.
     chi_mode: ChiMode = "one_sided"
@@ -100,7 +100,7 @@ class PagingConfig:
                 raise ValueError("Routing interventions require online resident simulation")
         if self.audit_dual and self.policy not in FACILITY:
             raise ValueError("Dual audit requires Facility-Location")
-        if self.eviction not in ("auto", "unified_lru", "renewal", "schedule_lru", "loopswap_ema"):
+        if self.eviction not in ("auto", "unified_lru", "unified_lfu", "renewal", "schedule_lru", "loopswap_ema"):
             raise ValueError("Unknown eviction override")
         if self.eviction != "auto" and self.policy in (*EXTRA_POLICIES, "Resident", "B0a"):
             raise ValueError("Eviction override requires a shared standard pool")
@@ -126,14 +126,20 @@ class PagingConfig:
             raise ValueError("Routing prices and thresholds must be finite and nonnegative")
         if self.refresh_interval < 1 or self.prefetch_slack_ms < 0 or self.page_bandwidth_gbps <= 0:
             raise ValueError("Invalid refresh interval or prefetch timing")
-        if self.policy in SELECTORS and (self.eviction != "auto" or (self.mode == "resident_sim" and 24*self.c > 512)):
-            raise ValueError("These selectors require the Markov pool; resident simulation is limited to 512 slots")
+        if self.policy in SELECTORS and (
+            self.eviction not in ("auto", "unified_lru", "unified_lfu")
+            or (self.mode == "resident_sim" and 24 * self.c > 512)
+        ):
+            raise ValueError(
+                "These selectors require Markov, unified_lru, or unified_lfu eviction; "
+                "resident simulation is limited to 512 slots"
+            )
         if self.policy in OEA and self.lambda_ > 1:
             raise ValueError("OEA mass threshold must be in [0, 1]")
         if self.single_graph and self.cuda_markov:
             raise ValueError("single_graph and cuda_markov are mutually exclusive")
-        if self.cuda_markov and (self.policy not in SELECTORS or self.mode != "resident_sim"):
-            raise ValueError("CUDA Markov mode requires OEA or XShare")
+        if self.cuda_markov and (self.policy not in SELECTORS or self.mode != "resident_sim" or self.eviction != "auto"):
+            raise ValueError("CUDA Markov mode requires OEA or XShare with auto eviction")
         if self.single_graph_vrel_mode not in (0, 1, 2):
             raise ValueError("single_graph_vrel_mode must be 0, 1, or 2")
         if self.single_graph_vrel_mode != 0 and not self.single_graph:
@@ -152,10 +158,10 @@ class PagingConfig:
                     f"Policy {self.policy!r} is not supported in single_graph mode; supported: {SINGLE_GRAPH_POLICIES}"
                 )
             if self.policy != "Resident":
-                if self.eviction not in ("auto", "unified_lru", "loopswap_ema"):
+                if self.eviction not in ("auto", "unified_lru", "unified_lfu", "loopswap_ema"):
                     raise ValueError(
                         f"Eviction {self.eviction!r} is not supported in single_graph mode "
-                        "(supported: 'auto', 'unified_lru', 'loopswap_ema')"
+                        "(supported: 'auto', 'unified_lru', 'unified_lfu', 'loopswap_ema')"
                     )
                 if self.prefetch_pmax != 0:
                     raise ValueError("Prefetch is not supported in single_graph mode")
@@ -183,7 +189,12 @@ class PagingConfig:
 
     @property
     def uses_renewal(self):
-        if self.online_weights is not None or self.single_graph or self.policy in SELECTORS or self.eviction in ("schedule_lru", "loopswap_ema", "unified_lru"):
+        if (
+            self.online_weights is not None
+            or self.single_graph
+            or self.policy in SELECTORS
+            or self.eviction in ("schedule_lru", "loopswap_ema", "unified_lru", "unified_lfu")
+        ):
             return False
         if self.eviction == "renewal":
             return True
@@ -193,8 +204,14 @@ class PagingConfig:
 
     @property
     def eviction_id(self):
-        return {"auto": 0, "unified_lru": 1, "renewal": 2,
-                "schedule_lru": 3, "loopswap_ema": 4}[self.eviction]
+        return {
+            "auto": 0,
+            "unified_lru": 1,
+            "renewal": 2,
+            "schedule_lru": 3,
+            "loopswap_ema": 4,
+            "unified_lfu": 5,
+        }[self.eviction]
 
     @property
     def strength(self):
@@ -326,10 +343,23 @@ class CacheGroup:
         if config.policy == "B0a":
             self.lru = [lib.cache_new(config.c) for _ in range(LAYERS)]
         elif config.policy != "Resident":
+            use_periodic = (
+                config.uses_renewal
+                or config.eviction == "loopswap_ema"
+                or (
+                    config.policy == "CECAR-style"
+                    and config.eviction in ("unified_lru", "unified_lfu")
+                )
+            )
             self.pools = [
-                RenewalPool(n, 0, fit if (config.uses_renewal or config.eviction == "loopswap_ema") else None, lib,
-                          method="Renewal" if (config.uses_renewal or config.eviction == "loopswap_ema") else "Unified-LRU",
-                          batch_size=min(4, config.logical_batch))
+                RenewalPool(
+                    n,
+                    0,
+                    fit if use_periodic else None,
+                    lib,
+                    method="Renewal" if use_periodic else "Unified-LRU",
+                    batch_size=min(4, config.logical_batch),
+                )
                 for n in config.slot_counts
             ]
             for pool in self.pools:
@@ -459,7 +489,11 @@ class RoutingCoordinator:
 
     def __init__(self, config, *, fit=None, chi=None, mocce=None):
         self.config = config
-        if config.eviction == "loopswap_ema":
+        if config.eviction == "loopswap_ema" or (
+            not config.single_graph
+            and config.policy == "CECAR-style"
+            and config.eviction in ("unified_lru", "unified_lfu")
+        ):
             fit = (np.full((48, 128), 8/128), np.ones((48, 3, 128)), np.ones((48, 513)))
         if config.uses_renewal and fit is None:
             with np.load(config.renewal_path, allow_pickle=False) as data:

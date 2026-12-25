@@ -187,7 +187,7 @@ def test_fixed_count_swaps():
     assert swap_weakest(ids, scores, 2).tolist() == [[0, 2, 1, 5]]
 
 
-@pytest.mark.parametrize("eviction", ["markov", "per_layer_lru", "unified_lru"])
+@pytest.mark.parametrize("eviction", ["markov", "per_layer_lru", "unified_lru", "unified_lfu"])
 def test_host_audit(eviction, tmp_path):
     from loopswap.vllm.routing_policies import RoutingCoordinator
 
@@ -300,3 +300,116 @@ def test_choice_scores_exclude_shifted_context_and_restore_order():
     requests = [(None, [1, 2], [5]), (None, [1], [2]), (None, [1, 2, 3, 4], [6])]
     assert scorer.score_choices(requests) == [(-5, True), (-2, False), (-6, True)]
     assert batches == [[((1,), (2, 5)), ((2, 3), (4, 6))], [((1,), (2,))]]
+
+
+def test_make_config_unified_lfu_and_single_graph(tmp_path):
+    cal = tmp_path / "mocce.json"
+    cal.write_text(json.dumps({"mean_logit_range": [5.0] * 24}))
+
+    for cli_args, expected_policy in (
+        (["--policy", "OEA-Cache", "--tau", "0.715", "--eviction", "unified_lfu"], "OEA-Cache"),
+        (["--policy", "CECAR", "--lam", "0.75", "--eviction", "unified_lfu"], "CECAR-style"),
+        (
+            ["--policy", "MoCCE", "--lam", "0.25", "--mocce-calibration", str(cal), "--eviction", "unified_lfu"],
+            "MoCCE",
+        ),
+        (["--policy", "LoopSwap-R", "--lam", "0.26", "--eviction", "unified_lfu"], "Facility-Location"),
+        (["--policy", "Drop-Miss", "--tau", "0.15", "--eviction", "unified_lfu"], "Drop-Miss"),
+    ):
+        p = argparse.ArgumentParser()
+        policy_args(p)
+        args = p.parse_args(["--model", str(tmp_path), *cli_args])
+        cfg = make_config(args, "bf16_paged")
+        assert cfg.policy == expected_policy
+        assert cfg.single_graph is True
+        assert cfg.eviction == "unified_lfu"
+
+    for bad_cli in (
+        ["--policy", "Per-Layer LRU", "--eviction", "unified_lfu"],
+        ["--policy", "Unified-LRU", "--eviction", "unified_lfu"],
+        ["--policy", "LoopSwap+Prefetch", "--eviction", "unified_lfu"],
+        ["--policy", "OEA-Cache", "--tau", "0.715", "--eviction", "per_layer_lru"],
+    ):
+        p = argparse.ArgumentParser()
+        policy_args(p)
+        args = p.parse_args(["--model", str(tmp_path), *bad_cli])
+        with pytest.raises(ValueError):
+            make_config(args, "bf16_paged")
+
+
+def test_unified_lfu_host_coordinators(tmp_path):
+    from loopswap.vllm.routing_policies import RoutingCoordinator
+
+    cal = tmp_path / "mocce.json"
+    cal.write_text(json.dumps({"mean_logit_range": [5.0] * 24}))
+
+    # 1) OEA-Cache + Unified-LFU via markov_planner.cpp
+    p = argparse.ArgumentParser()
+    policy_args(p)
+    args = p.parse_args(["--model", str(tmp_path), "--policy", "OEA-Cache", "--tau", "0.715", "--eviction", "unified_lfu"])
+    coord = RoutingCoordinator(make_config(args, "resident_sim"))
+    try:
+        rng = np.random.default_rng(7)
+        packet = np.zeros((4, 264), dtype=np.float32)
+        packet[:, 8:136] = rng.random((4, 128)).astype(np.float32)
+        packet[:, 136:264] = packet[:, 8:136]
+        packet.view(np.int32)[:, :8] = (-packet[:, 8:136]).argsort()[:, :8]
+        sel = np.empty((4, 8), np.int32)
+        slots = np.empty((4, 8), np.int32)
+        actions = np.empty((128, 2), np.int32)
+        for j in range(48):
+            coord.plan_decode(j, packet, np.arange(4, dtype=np.int32)[None], (0, 0, 0, 136), sel, slots, actions)
+        assert coord.groups[0].misses > 0
+    finally:
+        coord.close()
+
+    # 2) CECAR + MoCCE + Unified-LFU via cache_bridge.cpp / inkling_renewal.h
+    for cli_args in (
+        ["--policy", "CECAR", "--lam", "0.75", "--eviction", "unified_lfu"],
+        ["--policy", "MoCCE", "--lam", "0.25", "--mocce-calibration", str(cal), "--eviction", "unified_lfu"],
+    ):
+        p = argparse.ArgumentParser()
+        policy_args(p)
+        args = p.parse_args(["--model", str(tmp_path), *cli_args])
+        coord = RoutingCoordinator(make_config(args, "resident_sim"))
+        try:
+            packet = np.zeros((4, 264), dtype=np.float32)
+            packet[:, 8:136] = np.random.default_rng(11).random((4, 128)).astype(np.float32)
+            packet[:, 136:264] = packet[:, 8:136]
+            packet.view(np.int32)[:, :8] = (-packet[:, 8:136]).argsort()[:, :8]
+            sel = np.empty((4, 8), np.int32)
+            slots = np.empty((4, 8), np.int32)
+            actions = np.empty((128, 2), np.int32)
+            for j in range(48):
+                coord.plan_decode(j, packet, np.arange(4, dtype=np.int32)[None], (0, 0, 0, 136), sel, slots, actions)
+            assert coord.groups[0].misses > 0
+        finally:
+            coord.close()
+
+
+def test_downstream_long_context_validation(tmp_path):
+    inp = tmp_path / "in.jsonl"
+    inp.write_text('{"prompt": "hi"}\n')
+    run = subprocess.run(
+        [
+            sys.executable,
+            str(DIRECTORY / "eval_downstream.py"),
+            "--model",
+            str(tmp_path),
+            "--mode",
+            "generate",
+            "--input",
+            str(inp),
+            "--max-length",
+            "24576",
+            "--max-tokens",
+            "256",
+            "--max-num-batched-tokens",
+            "4096",
+            "--output",
+            str(tmp_path / "out.jsonl"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 2 and "--max-num-batched-tokens" in run.stderr

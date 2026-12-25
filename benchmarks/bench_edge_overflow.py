@@ -44,8 +44,8 @@ def main():
     args = parser.parse_args()
     if not args.model or not args.model.is_dir():
         parser.error("Set --model or LOOPSWAP_MODEL_DIR to a local Inkling2 checkpoint directory")
-    if not 1 <= args.batch_size <= 16 or not 8 <= args.cache_slots <= 128:
-        parser.error("Use batch size 1–16 and 8–128 slots per layer")
+    if not 1 <= args.batch_size <= 16 or not 4 <= args.cache_slots <= 128:
+        parser.error("Use batch size 1–16 and 4–128 slots per layer")
     length = args.prompt_len + args.decode_steps
     if args.prompt_len < 2 or args.decode_steps < 1 or length > 8192:
         parser.error("Use a prompt of at least two tokens and positive decode steps totaling at most 8192")

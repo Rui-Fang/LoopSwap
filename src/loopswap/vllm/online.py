@@ -32,7 +32,7 @@ class OnlineCoordinator(BatchUnionCoordinator):
             step_weights=config.online_weights,
             lam=config.lambda_,
             use_exchange=False,
-            eviction_mode=int(config.eviction == "unified_lru"),
+            eviction_mode={"unified_lru": 1, "unified_lfu": 3}.get(config.eviction, 0),
             selector_mode=int(config.separable_chi),
         )
         lib.batch_union_set_solver_modes.argtypes = [ct.c_void_p] + [ct.c_int] * 5

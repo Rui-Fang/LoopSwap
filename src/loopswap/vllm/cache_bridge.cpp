@@ -222,7 +222,7 @@ extern "C" int paged_plan_relaxed_groups(renewal::Pool* const* pools, renewal::P
 
 extern "C" void paged_set_eviction(renewal::Pool* pool, int mode, int batch) {
     pool->eviction_override = mode;
-    if (mode == 4) {
+    if (mode == 4 || ((mode == 1 || mode == 5) && pool->policy == renewal::periodic)) {
         const double p = 1. - std::pow(1. - double(renewal::top)/renewal::experts, batch);
         pool->ema_prior = p;
         pool->ema_age.resize(renewal::visits);

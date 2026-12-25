@@ -19,6 +19,7 @@ POLICIES = {
     "Facility-Location": "Facility-Location",
     "MoCCE": "MoCCE",
     "CECAR": "CECAR-style",
+    "Drop-Miss": "Drop-Miss",
     "OEA": "OEA-Std",
     "OEA-Cache": "OEA-Cache",
     "XShare": "XShare-TopK",
@@ -35,7 +36,13 @@ def policy_args(parser):
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--cache-slots", type=int, default=16, help="Slots per physical layer")
     parser.add_argument("--lam", type=float, default=0.0, help="Price or selector strength")
-    parser.add_argument("--tau", type=float, help="MoE-CORE or OEA threshold")
+    parser.add_argument("--tau", type=float, help="Drop-Miss, MoE-CORE or OEA threshold")
+    parser.add_argument(
+        "--eviction",
+        choices=("markov", "unified_lfu", "unified_lru", "per_layer_lru"),
+        default="markov",
+        help="Cache eviction policy for shared-pool routers",
+    )
     weights = parser.add_mutually_exclusive_group()
     weights.add_argument("--weights", type=Path, help="JSON report containing 48 weights")
     weights.add_argument("--uniform-weights", action="store_true")
@@ -46,6 +53,7 @@ def policy_args(parser):
 
 def make_config(args, mode):
     from .vllm import SINGLE_GRAPH_POLICIES, PagingConfig
+    from .vllm.markov_bridge import SELECTORS
 
     policy = POLICIES[args.policy]
     physical = mode != "resident_sim"
@@ -58,16 +66,21 @@ def make_config(args, mode):
     unbiased = getattr(args, "unbiased_score", False)
     if physical and (evict == "per_layer_lru" or unbiased):
         raise ValueError("Use resident_sim for per-layer routing comparisons or unbiased scores")
-    if audit or separate or evict != "markov":
+    if audit or separate or evict == "per_layer_lru":
         graph = False
     if not args.model or not args.model.is_dir():
         raise ValueError("Choose a local checkpoint with --model or LOOPSWAP_MODEL_DIR")
-    if not facility and (args.weights or audit or separate or unbiased or evict != "markov"):
-        raise ValueError("Weights, eviction overrides and LP audits require a LoopSwap policy")
+    if not facility and (args.weights or audit or separate or unbiased or evict == "per_layer_lru"):
+        raise ValueError("Weights, per-layer eviction, unbiased scores and LP audits require a LoopSwap policy")
+    evict_capable = (
+        facility or policy in (*SELECTORS, "MoCCE", "CECAR-style", "Drop-Miss")
+    ) and not prefetch
+    if evict != "markov" and not evict_capable:
+        raise ValueError("Eviction overrides require a shared-pool relaxed router")
     if prefetch and (args.lam or not physical):
         raise ValueError("LoopSwap+Prefetch requires physical serving at zero price")
-    if args.tau is not None and (args.lam or args.policy not in ("OEA", "OEA-Cache", "MoE-CORE")):
-        raise ValueError("Use --tau alone for OEA or MoE-CORE thresholds")
+    if args.tau is not None and (args.lam or args.policy not in ("OEA", "OEA-Cache", "MoE-CORE", "Drop-Miss")):
+        raise ValueError("Use --tau alone for Drop-Miss, OEA or MoE-CORE thresholds")
     price = args.lam if args.tau is None else args.tau
     if (
         args.policy
@@ -95,12 +108,13 @@ def make_config(args, mode):
         raise ValueError("MoE-Infinity requires --coactivation")
     if policy == "Pre-gated MoE" and not args.renewal:
         raise ValueError("Pre-gated MoE requires --renewal")
-    if not graph and policy in ("MoCCE", "CECAR-style") and args.batch_size > 4:
+    if not graph and policy in ("MoCCE", "CECAR-style", "Drop-Miss") and args.batch_size > 4:
         raise ValueError("Use at most four requests for this host selector")
-    eviction = "unified_lru" if evict == "unified_lru" else "auto"
-    if not graph and policy in ("MoCCE", "CECAR-style"):
+    eviction = evict if evict in ("unified_lru", "unified_lfu") else "auto"
+    if not graph and policy in ("MoCCE", "CECAR-style", "Drop-Miss") and evict == "markov":
         eviction = "loopswap_ema"
     weights = weights_from(args.weights) if facility else None
+    uses_tau = policy in ("MoE-CORE", "Drop-Miss")
     return PagingConfig(
         policy=policy,
         mode=mode,
@@ -109,8 +123,8 @@ def make_config(args, mode):
         checkpoint=args.model.resolve(),
         single_graph=graph,
         eviction=eviction,
-        lambda_=0.0 if policy == "MoE-CORE" else price,
-        tau=price if policy == "MoE-CORE" else 0.0,
+        lambda_=0.0 if uses_tau else price,
+        tau=price if uses_tau else 0.0,
         single_graph_weights=weights if graph else None,
         online_weights=None if graph else weights,
         layer_lru=evict == "per_layer_lru",

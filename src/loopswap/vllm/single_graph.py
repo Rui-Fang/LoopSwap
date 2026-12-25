@@ -226,16 +226,16 @@ class SingleGraphPhysicalSimulator:
             raise ValueError(
                 f"Policy {pol!r} is not supported in single_graph mode; supported: {SINGLE_GRAPH_POLICIES}"
             )
-        if cfg.eviction not in ("auto", "unified_lru", "loopswap_ema"):
+        if cfg.eviction not in ("auto", "unified_lru", "unified_lfu", "loopswap_ema"):
             raise ValueError(
                 f"Eviction {cfg.eviction!r} is not supported in single_graph mode "
-                "(supported: 'auto', 'unified_lru', 'loopswap_ema')"
+                "(supported: 'auto', 'unified_lru', 'unified_lfu', 'loopswap_ema')"
             )
         if cfg.prefetch_pmax != 0 or cfg.audit_dual or cfg.separable_chi:
             raise ValueError("prefetch_pmax, audit_dual, and separable_chi are not supported in single_graph mode")
         if pol == "B0a":
             ev_mode = 2
-        elif pol == "Unified-LFU":
+        elif pol == "Unified-LFU" or cfg.eviction == "unified_lfu":
             ev_mode = 3
         elif pol == "Unified-LRU" or cfg.eviction == "unified_lru":
             ev_mode = 1

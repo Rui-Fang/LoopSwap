@@ -96,6 +96,7 @@ struct NextGroup {
 
     // Cache directory
     int32_t last_access[PAGES]{};
+    int32_t lfu_cnt[PAGES]{};
     int32_t slot_of[PAGES]{};
     int32_t occupant[PAGES]{};
     int resident_count = 0;
@@ -151,6 +152,7 @@ struct NextGroup {
         evict_sum = 0;
         for (int p = 0; p < PAGES; ++p) {
             last_access[p] = -1;
+            lfu_cnt[p] = 0;
             slot_of[p] = -1;
             occupant[p] = -1;
         }
@@ -411,9 +413,10 @@ struct NextGroup {
             n_elig++;
         }
 
-        // Update last_access for hits
+        // Update LFU counts and last_access for hits
         for (int i = 0; i < n_act; ++i) {
             int page = layer * EXPERTS + act_list[i];
+            if (eviction_mode == 3) lfu_cnt[page] += 1;
             if (slot_of[page] >= 0) last_access[page] = step;
         }
 
@@ -437,7 +440,9 @@ struct NextGroup {
                     if (p < 0) continue;
                     int pl = p / EXPERTS, pe = p % EXPERTS;
                     if (pl == layer && act_mask[pe]) continue;
-                    double va = (eviction_mode == 0) ? compute_VA(visit, pl, pe, spow, beta_gate) : 0.0;
+                    double va = 0.0;
+                    if (eviction_mode == 0) va = compute_VA(visit, pl, pe, spow, beta_gate);
+                    else if (eviction_mode == 3) va = double(lfu_cnt[p]);
                     cands.push_back({va, last_access[p], p, sl});
                 }
                 auto cmp = [](const EvictCand& a, const EvictCand& b) {

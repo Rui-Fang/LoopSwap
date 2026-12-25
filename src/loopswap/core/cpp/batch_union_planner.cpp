@@ -95,6 +95,7 @@ struct NextGroup {
     std::vector<int> occupant;
     int slot_of[PAGES];
     int last_access[PAGES];
+    int32_t lfu_cnt[PAGES]{};
 
     int n_phase[VISITS]{};
     int a0[VISITS][EXPERTS]{};
@@ -180,6 +181,7 @@ struct NextGroup {
         std::fill(occupant.begin(), occupant.end(), -1);
         std::fill_n(slot_of, PAGES, -1);
         std::fill_n(last_access, PAGES, -1);
+        std::memset(lfu_cnt, 0, sizeof(lfu_cnt));
         std::memset(n_phase, 0, sizeof(n_phase));
         std::memset(a0, 0, sizeof(a0));
         std::memset(a1, 0, sizeof(a1));
@@ -515,6 +517,7 @@ struct NextGroup {
 
         for (int i = 0; i < n_act; ++i) {
             int page = layer * EXPERTS + act_list[i];
+            if (eviction_mode == 3) lfu_cnt[page] += 1;
             if (slot_of[page] >= 0) last_access[page] = step;
         }
 
@@ -539,7 +542,9 @@ struct NextGroup {
                         if (p < 0) continue;
                         int pl = p / EXPERTS, pe = p % EXPERTS;
                         if (pl == layer && act_mask[pe]) continue;
-                        double va = (eviction_mode == 0) ? compute_VA(visit, pl, pe, sp, beta_gate) : 0.0;
+                        double va = 0.0;
+                        if (eviction_mode == 0) va = compute_VA(visit, pl, pe, sp, beta_gate);
+                        else if (eviction_mode == 3) va = double(lfu_cnt[p]);
                         cands.push_back({va, last_access[p], p, sl});
                     }
                     auto cmp = [](const EvictCand& a, const EvictCand& b) {
